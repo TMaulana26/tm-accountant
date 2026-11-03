@@ -208,3 +208,137 @@ test('AccountingService smart wallet matching detects wallets from phrases and p
         ->and($accounting->detectWalletFromText('nasi goreng via bca')->code)->toBe('1-10002')
         ->and($accounting->detectWalletFromText('tidak ada rekening sama sekali'))->toBeNull();
 });
+
+test('image receipt automatically resolves exact wallet by bank account number or e-wallet phone number in OCR text', function () {
+    $parent = Account::where('code', '1-10000')->firstOrFail();
+
+    $jagoMain = Account::create([
+        'code' => '1-10003',
+        'name' => 'Bank Jago / Digital',
+        'account_number' => '506673278142',
+        'account_holder' => 'Tama',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $parent->id,
+        'is_active' => true,
+    ]);
+
+    $jagoTangerang = Account::create([
+        'code' => '1-10006',
+        'name' => 'Jago (Biaya Tangerang)',
+        'account_number' => '506148720886',
+        'account_holder' => 'Tama',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $parent->id,
+        'is_active' => true,
+    ]);
+
+    $gopay = Account::create([
+        'code' => '1-10002-GP',
+        'name' => 'E-Wallet GoPay',
+        'account_number' => '089648046433',
+        'account_holder' => 'Tama',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $parent->id,
+        'is_active' => true,
+    ]);
+
+    $dana = Account::create([
+        'code' => '1-10004',
+        'name' => 'E-Wallet DANA',
+        'account_number' => '089648046433',
+        'account_holder' => 'Tama',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $parent->id,
+        'is_active' => true,
+    ]);
+
+    $shopeepay = Account::create([
+        'code' => '1-10005',
+        'name' => 'E-Wallet ShopeePay',
+        'account_number' => '089648046433',
+        'account_holder' => 'Tama',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $parent->id,
+        'is_active' => true,
+    ]);
+
+    $accounting = app(AccountingService::class);
+
+    // 1. Exact Jago pocket account number 506148720886 -> Jago (Biaya Tangerang), not generic Bank Jago / Digital
+    $ocrJagoTangerang = "Jago Syariah\nEMI SUHAEMI YUSUF\nRp1.500.000\nSumber akun\nTAUFIK MAULANA\nJago 506148720886";
+    expect($accounting->findWalletByAccountNumber($ocrJagoTangerang)?->id)->toBe($jagoTangerang->id);
+
+    // 2. Exact Jago main account number 506673278142 (even with Nama Acquirer: DANA on QRIS) -> Bank Jago / Digital
+    $ocrJagoMainQris = "Jago Syariah\nKopi AKNK\nRp30.000\nSumber akun\nJago 506673278142\nNama Acquirer\nDANA";
+    expect($accounting->findWalletByAccountNumber($ocrJagoMainQris)?->id)->toBe($jagoMain->id);
+
+    // 3. Shared phone number (+62) 896-4804-6433 on Shopee order -> E-Wallet ShopeePay
+    $ocrShopee = "Rincian Pesanan\nSPX Standard\nAlamat Pengiriman\nTaufik Maulana (+62) 896-4804-6433\nVoucher Shopee Digunakan\nTotal Pesanan: Rp26.985";
+    expect($accounting->findWalletByAccountNumber($ocrShopee)?->id)->toBe($shopeepay->id);
+
+    // 4. Shared phone number 0896-4804-6433 on GoPay / Gojek receipt -> E-Wallet GoPay
+    $ocrGopay = "GoPay\nPembayaran GoFood berhasil\nNo. HP: 0896-4804-6433\nTotal: Rp45.000";
+    expect($accounting->findWalletByAccountNumber($ocrGopay)?->id)->toBe($gopay->id);
+
+    // 5. E-commerce order with shipping phone 6289648046433 but paid via Jago ("Metode pembayaran: Jago / Jago Syariah") -> Bank Jago / Digital
+    $ocrEcommercePaidWithJago = "Detail pesanan\n6289648046433\nMetode pembayaran\nJago / Jago Syariah\nTotal belanja Rp251.200";
+    expect($accounting->detectWalletFromText($ocrEcommercePaidWithJago)?->id)->toBe($jagoMain->id);
+
+    // 6. End-to-end Telegram photo upload without wallet in caption ("Bayar kosan") where OCR has Jago 506148720886
+    $img = imagecreatetruecolor(100, 100);
+    ob_start();
+    imagejpeg($img);
+    $validImageBytes = ob_get_clean();
+    imagedestroy($img);
+
+    Http::fake([
+        'https://api.telegram.org/botmock_bot_token/getFile' => Http::response([
+            'ok' => true,
+            'result' => ['file_id' => 'photo_kosan', 'file_path' => 'photos/kosan.jpg'],
+        ], 200),
+        'https://api.telegram.org/file/botmock_bot_token/photos/kosan.jpg' => Http::response($validImageBytes, 200),
+        'https://api.telegram.org/botmock_bot_token/sendMessage' => Http::response(['ok' => true, 'result' => []], 200),
+    ]);
+
+    $mockAi = mock(AiServiceManager::class);
+    $mockAi->shouldReceive('processReceiptImage')
+        ->once()
+        ->with($validImageBytes, 'image/jpeg', 'Bayar kosan')
+        ->andReturn([
+            'intent' => 'record_expense',
+            'parameters' => [
+                'amount' => 1500000,
+                'description' => 'Bayar Kosan kepada Emi Suhaemi Yusuf',
+                'expense_account' => 'Tempat Tinggal, Kos & Sewa',
+                'payment_account' => 'Bank Jago / Digital', // AI guessed main Jago instead of Biaya Tangerang
+                'date' => '2026-11-01',
+            ],
+            'ocr_text' => $ocrJagoTangerang,
+            'reply_text' => null,
+        ]);
+
+    $this->app->instance(AiServiceManager::class, $mockAi);
+
+    $botService = app(TelegramBotService::class);
+    $botService->handleUpdate([
+        'message' => [
+            'message_id' => 888,
+            'chat' => ['id' => 123456789],
+            'from' => ['id' => 123456789, 'username' => 'testuser'],
+            'caption' => 'Bayar kosan',
+            'photo' => [
+                ['file_id' => 'photo_kosan', 'width' => 800, 'height' => 1200],
+            ],
+        ],
+    ]);
+
+    $entry = JournalEntry::latest('id')->firstOrFail();
+    $creditItem = $entry->items()->where('credit', '>', 0)->firstOrFail();
+    expect($creditItem->account_id)->toBe($jagoTangerang->id)
+        ->and($creditItem->account->name)->toBe('Jago (Biaya Tangerang)');
+});

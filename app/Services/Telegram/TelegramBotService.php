@@ -483,15 +483,22 @@ class TelegramBotService
             $intent = $aiResult['intent'];
             $params = $aiResult['parameters'];
 
-            // Extra safeguard: If caption explicitly specifies a wallet, guarantee params reflects it
-            if (! empty($caption)) {
-                $captionWallet = $this->accountingService->detectWalletFromText($caption);
-                if ($captionWallet) {
-                    if ($intent === 'record_expense') {
-                        $params['payment_account'] = $captionWallet->name;
-                    } elseif ($intent === 'record_income') {
-                        $params['deposit_account'] = $captionWallet->name;
-                    }
+            // Extra safeguard:
+            // 1. If caption explicitly specifies a wallet, guarantee params reflects it.
+            // 2. Otherwise, if OCR text contains a registered bank account number or e-wallet phone number, enforce that exact wallet.
+            $resolvedPhotoWallet = ! empty($caption)
+                ? $this->accountingService->detectWalletFromText($caption)
+                : null;
+
+            if (! $resolvedPhotoWallet && ! empty($ocrText)) {
+                $resolvedPhotoWallet = $this->accountingService->findWalletByAccountNumber($ocrText);
+            }
+
+            if ($resolvedPhotoWallet) {
+                if ($intent === 'record_expense') {
+                    $params['payment_account'] = $resolvedPhotoWallet->name;
+                } elseif ($intent === 'record_income') {
+                    $params['deposit_account'] = $resolvedPhotoWallet->name;
                 }
             }
 

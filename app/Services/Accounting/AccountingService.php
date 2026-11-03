@@ -523,6 +523,12 @@ class AccountingService
             }
         }
 
+        // 1.5. Match by exact bank account number or e-wallet phone number present in text/OCR
+        $byAccountNumber = $this->findWalletByAccountNumber($keyword, $wallets);
+        if ($byAccountNumber) {
+            return $byAccountNumber;
+        }
+
         // 2. Substring match on clean keyword
         if (! empty($cleanKeyword)) {
             $substringMatches = $wallets->filter(function (Account $wallet) use ($cleanKeyword): bool {
@@ -683,6 +689,111 @@ class AccountingService
         }
 
         return $this->findPaymentAccount($text, fallbackToDefault: false);
+    }
+
+    /**
+     * Match an active Cash/Bank wallet by bank account number or e-wallet phone number found in text/OCR.
+     *
+     * @param  ?Collection<int, Account>  $wallets
+     */
+    public function findWalletByAccountNumber(?string $text, $wallets = null): ?Account
+    {
+        if (empty($text)) {
+            return null;
+        }
+
+        $wallets = $wallets ?? Account::where('category', AccountCategory::CashAndBank)
+            ->whereNotNull('parent_id')
+            ->where('is_active', true)
+            ->get();
+
+        // Normalize inline number separators (spaces, dashes, dots, parentheses, plus) per line without merging across lines
+        $normalizedLines = array_map(function (string $line): string {
+            $collapsed = preg_replace('/(\d)[\h\-\.\(\)]+(\d)/u', '$1$2', $line);
+            $collapsed = preg_replace('/(\d)[\h\-\.\(\)]+(\d)/u', '$1$2', (string) $collapsed);
+
+            return preg_replace('/\(\+62\)\s*(\d)/u', '62$1', (string) $collapsed) ?? (string) $collapsed;
+        }, preg_split('/\R/u', $text) ?: [$text]);
+
+        $normalizedText = implode("\n", $normalizedLines);
+
+        $bankMatches = collect();
+        $phoneMatches = collect();
+
+        foreach ($wallets as $wallet) {
+            $rawAccNum = trim((string) $wallet->account_number);
+            $digits = preg_replace('/\D+/', '', $rawAccNum) ?? '';
+            if (strlen($digits) < 5) {
+                continue;
+            }
+
+            $isPhone = (bool) preg_match('/^(08|628)\d{7,13}$/', $digits);
+            $variants = [$digits];
+
+            if (str_starts_with($digits, '08')) {
+                $variants[] = '62'.substr($digits, 1);
+            } elseif (str_starts_with($digits, '628')) {
+                $variants[] = '0'.substr($digits, 2);
+            }
+
+            foreach (array_unique($variants) as $variant) {
+                if (preg_match('/(?<!\d)'.preg_quote($variant, '/').'(?!\d)/', $normalizedText)) {
+                    if ($isPhone) {
+                        $phoneMatches->push($wallet);
+                    } else {
+                        $bankMatches->push($wallet);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 1. Bank account numbers (e.g. 506673278142, 506148720886, 504711264967) are globally unique and highest confidence
+        if ($bankMatches->isNotEmpty()) {
+            return $this->pickBestWalletCandidate($bankMatches, $text);
+        }
+
+        // 2. E-Wallet phone numbers (e.g. 089648046433 / +62 896-4804-6433)
+        if ($phoneMatches->isNotEmpty()) {
+            $lowerText = strtolower($text);
+
+            // Guard against shipping address phone numbers on e-commerce orders paid via a bank (e.g. "Metode pembayaran: Jago / Jago Syariah")
+            $mentionsEwalletBrand = (bool) preg_match('/\b(shopeepay|shopee|gopay|go-pay|gojek|gofood|goride|gocar|dana|ovo)\b/iu', $lowerText);
+            $explicitBankPaymentMethod = (bool) preg_match('/metode\s+pembayaran[\s:]+(?:bank\s+)?(?:jago|bca|mandiri|bri|bni|bsi|seabank|jenius)\b/iu', $lowerText);
+
+            if ($explicitBankPaymentMethod && ! $mentionsEwalletBrand) {
+                return null;
+            }
+
+            if ($phoneMatches->count() === 1) {
+                return $phoneMatches->first();
+            }
+
+            // Disambiguate when multiple e-wallets share the same mobile phone number (GoPay, DANA, ShopeePay)
+            $brandPatterns = [
+                'shopeepay' => '/\b(shopeepay|shopee\s*pay|saldo\s+shopeepay|voucher\s+shopee|spx|shopee)\b/iu',
+                'gopay' => '/\b(gopay|go-pay|go\s*pay|gojek|gofood|goride|gocar|gosend)\b/iu',
+                'dana' => '/\b(dana\s+protection|saldo\s+dana|kirim\s+uang.*dana|\bdana\b)\b/iu',
+                'ovo' => '/\b(ovo)\b/iu',
+            ];
+
+            foreach ($brandPatterns as $brandKey => $regex) {
+                if ($brandKey === 'dana' && preg_match('/nama\s+acquirer[\s:]+dana/iu', $lowerText) && ! preg_match('/^(?!.*nama\s+acquirer).*\bdana\b/imu', $lowerText)) {
+                    continue;
+                }
+
+                if (preg_match($regex, $lowerText)) {
+                    $matchedByBrand = $phoneMatches->first(fn (Account $w) => stripos($w->name, $brandKey) !== false);
+                    if ($matchedByBrand) {
+                        return $matchedByBrand;
+                    }
+                }
+            }
+
+            return $phoneMatches->first();
+        }
+
+        return null;
     }
 
     /**

@@ -152,7 +152,15 @@ class AiServiceManager
         $accountingService = app(AccountingService::class);
         $detectedWallet = ! empty($caption) ? $accountingService->detectWalletFromText($caption) : null;
 
-        // Fallback: If caption did not specify a wallet, inspect OCR text for screenshot bank/e-wallet headers
+        // Priority 2: If caption did not specify a wallet, check if OCR text contains an exact registered account_number / e-wallet phone number
+        if (! $detectedWallet && ! empty($ocrText)) {
+            $accountNumWallet = $accountingService->findWalletByAccountNumber($ocrText);
+            if ($accountNumWallet) {
+                $detectedWallet = $accountNumWallet;
+            }
+        }
+
+        // Priority 3: Fallback to general wallet name detection from OCR text
         if (! $detectedWallet && ! empty($ocrText)) {
             $currentParamWallet = (string) ($aiResult['parameters']['payment_account'] ?? $aiResult['parameters']['deposit_account'] ?? '');
             if ($currentParamWallet === '' || stripos($currentParamWallet, 'tunai') !== false) {
@@ -252,8 +260,16 @@ class AiServiceManager
 
         $cashAccounts = $accounts->where('category.value', 'cash_and_bank')->map(function ($a) use ($defaultWallet) {
             $badge = ($defaultWallet && $a->id === $defaultWallet->id) ? ' [DOMPET DEFAULT UTAMA]' : '';
+            $accInfo = [];
+            if (! empty($a->account_number)) {
+                $accInfo[] = "No. Rek/HP: {$a->account_number}";
+            }
+            if (! empty($a->account_holder)) {
+                $accInfo[] = "A.n: {$a->account_holder}";
+            }
+            $meta = ! empty($accInfo) ? ' ('.implode(' | ', $accInfo).')' : '';
 
-            return "- [{$a->code}] {$a->name}{$badge}";
+            return "- [{$a->code}] {$a->name}{$meta}{$badge}";
         })->implode("\n");
         $expenseAccounts = $accounts->where('type.value', 'expense')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
         $revenueAccounts = $accounts->where('type.value', 'revenue')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
