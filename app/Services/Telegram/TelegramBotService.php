@@ -247,14 +247,40 @@ class TelegramBotService
             // Extract replied-to journal number & build short-term conversation context
             $replyToMessage = $message['reply_to_message'] ?? null;
             $repliedJournalNumber = $this->extractRepliedJournalNumber($chatId, $replyToMessage);
-            $conversationContext = $this->buildRecentConversationContext($chatId, $telegramLog->id, $replyToMessage, $repliedJournalNumber);
+            $conversationContext = $this->buildRecentConversationContext($chatId, $telegramLog->id, $replyToMessage, $repliedJournalNumber, $text);
             AiServiceManager::$activeConversationContext = $conversationContext;
 
             // Process through AI Provider Manager (Ollama, DeepSeek, OpenAI, etc.)
             $aiResult = $this->aiManager->processMessage($text);
 
             $intent = $aiResult['intent'];
-            $params = $aiResult['parameters'];
+            $params = $aiResult['parameters'] ?? [];
+
+            // Normalize parameter names between AI tool schema and internal handlers
+            if (empty($params['journal_number']) && ! empty($params['entry_number'])) {
+                $params['journal_number'] = $params['entry_number'];
+            }
+            if (empty($params['payment_account']) && ! empty($params['wallet_account'])) {
+                $params['payment_account'] = $params['wallet_account'];
+            }
+
+            // Deterministic Guardrail: If AI classified a complete standalone transaction sentence as update_transaction
+            // without an explicit reply or correction keyword, convert it to record_expense so it never overwrites prior entries.
+            if ($intent === 'update_transaction' && empty($replyToMessage) && empty($repliedJournalNumber) && $this->isStandaloneTransactionMessage($text)) {
+                $extractedAmount = (! empty($params['amount']) && (float) $params['amount'] > 0)
+                    ? (float) $params['amount']
+                    : $this->extractAmountFromText($text);
+
+                if ($extractedAmount > 0) {
+                    $intent = 'record_expense';
+                    $params['amount'] = $extractedAmount;
+                    $params['description'] = ! empty($params['description'])
+                        ? $params['description']
+                        : $this->extractDescriptionFromStandaloneText($text);
+                    $params['expense_account'] = $params['expense_account']
+                        ?? ($params['category_account'] ?? $this->guessExpenseCategoryFromText($text));
+                }
+            }
 
             if ($intent === 'update_transaction' && empty($params['journal_number']) && ! empty($repliedJournalNumber)) {
                 $params['journal_number'] = $repliedJournalNumber;
@@ -567,7 +593,13 @@ class TelegramBotService
         $date = ! empty($params['date']) ? Carbon::parse($params['date']) : now();
 
         $expenseAccount = $this->accountingService->findOrCreateExpenseAccount($expenseAccountName);
-        $paymentAccount = $this->accountingService->findPaymentAccount($paymentAccountKeyword);
+
+        if (! $isOcr && ! empty($log->raw_text)) {
+            $explicitWalletInText = $this->accountingService->detectWalletFromText($log->raw_text);
+            $paymentAccount = $explicitWalletInText ?? $this->accountingService->getDefaultPaymentAccount();
+        } else {
+            $paymentAccount = $this->accountingService->findPaymentAccount($paymentAccountKeyword);
+        }
 
         // Auto-lookup open debt nominal if user said "lunasin hutang ke ..." without specifying amount
         if ($amount <= 0 && ($expenseAccount->type === AccountType::Liability || preg_match('/\b(lunasin|lunasi|bayar\s+hutang|bayar\s+utang|cicil)\b/iu', $description.' '.$expenseAccountName))) {
@@ -677,7 +709,13 @@ class TelegramBotService
         $date = ! empty($params['date']) ? Carbon::parse($params['date']) : now();
 
         $incomeAccount = $this->accountingService->findOrCreateIncomeAccount($incomeAccountName);
-        $depositAccount = $this->accountingService->findPaymentAccount($depositAccountKeyword);
+
+        if (empty($receiptImage) && ! empty($log->raw_text)) {
+            $explicitWalletInText = $this->accountingService->detectWalletFromText($log->raw_text);
+            $depositAccount = $explicitWalletInText ?? $this->accountingService->getDefaultPaymentAccount();
+        } else {
+            $depositAccount = $this->accountingService->findPaymentAccount($depositAccountKeyword);
+        }
 
         // Auto-lookup open receivable nominal if user said "A Vio lunasin hutang ke bank Jago" without specifying amount
         if ($amount <= 0 && ($incomeAccount->category === AccountCategory::AccountsReceivable || preg_match('/\b(lunasin|lunasi|bayar\s+hutang|bayar\s+utang|cicil|piutang)\b/iu', $description.' '.$incomeAccountName))) {
@@ -880,25 +918,10 @@ class TelegramBotService
         string $chatId,
         int $excludeLogId,
         ?array $replyToMessage = null,
-        ?string $repliedJournalNumber = null
+        ?string $repliedJournalNumber = null,
+        ?string $currentText = null
     ): array {
-        $recentLogs = TelegramMessage::with('journalEntry')
-            ->where('chat_id', $chatId)
-            ->where('id', '!=', $excludeLogId)
-            ->where('created_at', '>=', now()->subMinutes(10))
-            ->orderByDesc('id')
-            ->limit(3)
-            ->get()
-            ->reverse();
-
         $context = [];
-        foreach ($recentLogs as $msg) {
-            $context[] = [
-                'user' => (string) $msg->raw_text,
-                'assistant' => Str::limit(trim(strip_tags((string) $msg->ai_response)), 240),
-                'journal_number' => $msg->journalEntry?->entry_number,
-            ];
-        }
 
         if (! empty($replyToMessage)) {
             $repliedText = trim(strip_tags((string) ($replyToMessage['text'] ?? ($replyToMessage['caption'] ?? ''))));
@@ -909,9 +932,154 @@ class TelegramBotService
                     'journal_number' => $repliedJournalNumber,
                 ];
             }
+
+            return $context;
+        }
+
+        // If user sent a self-contained standalone transaction sentence without replying,
+        // do not inject previous completed transactions to avoid AI memory wallet/intent contamination.
+        if (! empty($currentText) && $this->isStandaloneTransactionMessage($currentText)) {
+            $lastLog = TelegramMessage::where('chat_id', $chatId)
+                ->where('id', '!=', $excludeLogId)
+                ->where('created_at', '>=', now()->subMinutes(5))
+                ->latest('id')
+                ->first();
+
+            if (! $lastLog || $lastLog->intent !== 'general_chat') {
+                return [];
+            }
+        }
+
+        $recentLogs = TelegramMessage::with('journalEntry')
+            ->where('chat_id', $chatId)
+            ->where('id', '!=', $excludeLogId)
+            ->where('created_at', '>=', now()->subMinutes(10))
+            ->orderByDesc('id')
+            ->limit(3)
+            ->get();
+
+        // Stop collecting history as soon as we hit a Reverted message (undo barrier),
+        // so the AI never sees or jumps back to older transactions prior to an Undo.
+        $validLogs = [];
+        foreach ($recentLogs as $msg) {
+            if ($msg->status === TelegramMessageStatus::Reverted) {
+                break;
+            }
+            if ($msg->status !== TelegramMessageStatus::Processed) {
+                continue;
+            }
+            $validLogs[] = $msg;
+        }
+
+        foreach (array_reverse($validLogs) as $msg) {
+            $context[] = [
+                'user' => (string) $msg->raw_text,
+                'assistant' => Str::limit(trim(strip_tags((string) $msg->ai_response)), 240),
+                'journal_number' => $msg->journalEntry?->entry_number,
+            ];
         }
 
         return $context;
+    }
+
+    /**
+     * Determine whether a message is a complete, self-contained transaction sentence
+     * (contains a numeric amount and an activity description, without explicit edit/correction keywords).
+     */
+    protected function isStandaloneTransactionMessage(string $text): bool
+    {
+        $trimmed = trim($text);
+        if ($trimmed === '') {
+            return false;
+        }
+
+        // If message contains explicit correction/edit keywords, it is NOT a standalone new transaction
+        if (preg_match('/\b(ralat|ubah|ganti|koreksi|salah|revisi|harusnya|edit)\b/iu', $trimmed)) {
+            return false;
+        }
+
+        // Must contain a numeric amount
+        if (! preg_match('/\b\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)?\b/iu', $trimmed)) {
+            return false;
+        }
+
+        // Strip numeric amounts, currency words, and wallet payment clauses to verify an activity description exists
+        $withoutAmount = preg_replace('/\b(?:rp\.?\s*)?\d+(?:[.,]\d+)*\s*(?:k|rb|ribu|jt|juta)?\b/iu', ' ', $trimmed);
+        $withoutWalletClause = $this->cleanDescription((string) $withoutAmount);
+        $withoutGenericWords = preg_replace('/\b(pakai|pake|via|dari|ke|lewat|menggunakan|melalui|dengan|dompet|rekening|bank|e-wallet|kartu|debit|tunai|cash|uang|gopay|shopeepay|shopee|dana|ovo|jago|bca|mandiri|bri|bni|bsi|seabank|jenius)\b/iu', ' ', $withoutWalletClause);
+        $cleanWords = array_filter(
+            preg_split('/\s+/u', trim((string) $withoutGenericWords)) ?: [],
+            fn (string $w) => mb_strlen(preg_replace('/[^a-zA-Z]/u', '', $w)) >= 3
+        );
+
+        return count($cleanWords) >= 1;
+    }
+
+    /**
+     * Extract numeric amount from natural Indonesian transaction text (e.g. "35500", "50k", "1.5jt", "25rb").
+     */
+    protected function extractAmountFromText(string $text): float
+    {
+        if (preg_match('/\b(?:rp\.?\s*)?(\d+(?:[.,]\d+)?)\s*(k|rb|ribu|jt|juta)\b/iu', $text, $m)) {
+            $rawNum = str_replace(',', '.', $m[1]);
+            $val = (float) $rawNum;
+            $unit = strtolower($m[2]);
+
+            return match ($unit) {
+                'k', 'rb', 'ribu' => $val * 1000,
+                'jt', 'juta' => $val * 1000000,
+                default => $val,
+            };
+        }
+
+        if (preg_match('/\b(?:rp\.?\s*)?(\d{1,3}(?:\.\d{3})+|\d{4,})\b/iu', $text, $m)) {
+            return (float) str_replace('.', '', $m[1]);
+        }
+
+        return 0.0;
+    }
+
+    /**
+     * Extract clean activity description from a standalone transaction sentence.
+     */
+    protected function extractDescriptionFromStandaloneText(string $text): string
+    {
+        $withoutLeadingOrTrailingAmount = preg_replace('/^\s*(?:rp\.?\s*)?\d+(?:[.,]\d+)*\s*(?:k|rb|ribu|jt|juta)?\s+/iu', '', trim($text));
+        $withoutLeadingOrTrailingAmount = preg_replace('/\s+(?:rp\.?\s*)?\d+(?:[.,]\d+)*\s*(?:k|rb|ribu|jt|juta)?\s*$/iu', '', (string) $withoutLeadingOrTrailingAmount);
+        $cleaned = $this->cleanDescription(trim((string) $withoutLeadingOrTrailingAmount));
+
+        return $cleaned !== '' ? Str::title($cleaned) : 'Pengeluaran';
+    }
+
+    /**
+     * Guess default expense category name from natural text keywords.
+     */
+    protected function guessExpenseCategoryFromText(string $text): string
+    {
+        $lower = strtolower($text);
+        if (preg_match('/\b(ongkos|gojek|gocar|grab|maxim|bensin|pertalite|pertamax|parkir|tol|kereta|krl|stasiun|tiket|bus|angkot)\b/iu', $lower)) {
+            return 'Transportasi & Bensin';
+        }
+        if (preg_match('/\b(donasi|sedekah|infaq|infak|zakat|masjid|amal|kasih\s+uang)\b/iu', $lower)) {
+            return 'Donasi, Zakat & Sedekah';
+        }
+        if (preg_match('/\b(kopi|ngopi|cafe|kafe|nongkrong|starbucks)\b/iu', $lower)) {
+            return 'Kafe, Resto & Nongkrong';
+        }
+        if (preg_match('/\b(beras|telur|telor|sayur|masak|dapur|indomaret|alfamart|supermarket|cuka\s+apel|sabun|shampoo)\b/iu', $lower)) {
+            return 'Belanja Dapur & Groceries';
+        }
+        if (preg_match('/\b(kos|kosan|kontrakan|sewa)\b/iu', $lower)) {
+            return 'Tempat Tinggal, Kos & Sewa';
+        }
+        if (preg_match('/\b(hutang|utang|cicilan)\b/iu', $lower)) {
+            return 'Hutang Pribadi / Pinjaman';
+        }
+        if (preg_match('/\b(tabungan|investasi|reksadana|saham|arisan|emas)\b/iu', $lower)) {
+            return 'Investasi & Tabungan Berjangka';
+        }
+
+        return 'Makanan & Minuman (Harian)';
     }
 
     /**
@@ -919,6 +1087,13 @@ class TelegramBotService
      */
     protected function executeUpdateTransaction(string $chatId, array $params, TelegramMessage $log): void
     {
+        if (empty($params['journal_number']) && ! empty($params['entry_number'])) {
+            $params['journal_number'] = $params['entry_number'];
+        }
+        if (empty($params['payment_account']) && ! empty($params['wallet_account'])) {
+            $params['payment_account'] = $params['wallet_account'];
+        }
+
         $journalNumber = trim($params['journal_number'] ?? '');
         $journal = null;
 
@@ -929,19 +1104,29 @@ class TelegramBotService
         }
 
         if (! $journal) {
-            $latestTelegramWithJournal = TelegramMessage::with('journalEntry.items.account')
+            // Inspect ONLY the single most recent transaction message in this chat within the last 3 minutes.
+            // Stop-on-Reverted Guardrail: if the latest transaction message was Reverted (undone),
+            // NEVER jump backward over it to overwrite an older transaction!
+            $latestTransactionMsg = TelegramMessage::with('journalEntry.items.account')
                 ->where('chat_id', $chatId)
                 ->where('id', '!=', $log->id)
-                ->whereNotNull('journal_entry_id')
+                ->whereIn('intent', ['record_expense', 'record_income', 'record_transfer', 'update_transaction'])
+                ->whereIn('status', [TelegramMessageStatus::Processed, TelegramMessageStatus::Reverted])
+                ->where('created_at', '>=', now()->subMinutes(3))
                 ->latest('id')
                 ->first();
 
-            $journal = $latestTelegramWithJournal?->journalEntry
-                ?? JournalEntry::with('items.account')->latest('id')->first();
+            if (
+                $latestTransactionMsg
+                && $latestTransactionMsg->status === TelegramMessageStatus::Processed
+                && $latestTransactionMsg->journal_entry_id !== null
+            ) {
+                $journal = $latestTransactionMsg->journalEntry;
+            }
         }
 
         if (! $journal) {
-            $msg = '⚠️ <b>Transaksi Tidak Ditemukan:</b> Belum ada transaksi yang dapat diubah. Silakan reply langsung pada pesan bukti transaksi yang ingin dikoreksi.';
+            $msg = '⚠️ <b>Transaksi Tidak Ditemukan:</b> Tidak ada transaksi aktif barusan yang dapat diubah. Silakan reply langsung pada pesan konfirmasi transaksi yang ingin Anda ralat.';
             $this->sendMessage($chatId, $msg);
             $log->update(['ai_response' => $msg, 'status' => TelegramMessageStatus::Failed]);
 
@@ -950,7 +1135,7 @@ class TelegramBotService
 
         $newWallet = ! empty($params['payment_account'])
             ? $this->accountingService->findPaymentAccount($params['payment_account'])
-            : null;
+            : (! empty($log->raw_text) ? $this->accountingService->detectWalletFromText($log->raw_text) : null);
 
         $newCategory = null;
         if (! empty($params['category_account'])) {
@@ -970,6 +1155,23 @@ class TelegramBotService
             ? $this->cleanDescription(trim($params['description']))
             : null;
 
+        // Capture pre-edit snapshot so "Batalkan Koreksi" restores the original journal instead of hard-deleting it
+        $previousSnapshot = [
+            'journal_id' => $journal->id,
+            'entry_number' => $journal->entry_number,
+            'date' => $journal->date?->toDateTimeString(),
+            'description' => $journal->description,
+            'reference_number' => $journal->reference_number,
+            'source' => $journal->source instanceof JournalSource ? $journal->source->value : (string) $journal->source,
+            'receipt_image' => $journal->receipt_image,
+            'items' => $journal->items->map(fn ($i) => [
+                'account_id' => $i->account_id,
+                'debit' => (float) $i->debit,
+                'credit' => (float) $i->credit,
+                'memo' => $i->memo,
+            ])->all(),
+        ];
+
         $updatedJournal = $this->accountingService->modifyJournalEntryQuick(
             journal: $journal,
             newWallet: $newWallet,
@@ -978,8 +1180,14 @@ class TelegramBotService
             newDescription: $newDescription
         );
 
+        Cache::put("tg_undo_edit_{$log->id}", $previousSnapshot, now()->addHours(24));
+
+        $rawPayload = is_array($log->raw_ai_payload) ? $log->raw_ai_payload : [];
+        $rawPayload['previous_snapshot'] = $previousSnapshot;
+
         $log->update([
             'journal_entry_id' => $updatedJournal->id,
+            'raw_ai_payload' => $rawPayload,
             'status' => TelegramMessageStatus::Processed,
         ]);
 
@@ -1012,7 +1220,7 @@ class TelegramBotService
         $keyboard = [
             'inline_keyboard' => [
                 [
-                    ['text' => '↩️ Batalkan / Undo', 'callback_data' => "undo_journal_{$updatedJournal->id}"],
+                    ['text' => '↩️ Batalkan Koreksi (Kembalikan Semula)', 'callback_data' => "undo_edit_{$log->id}"],
                 ],
             ],
         ];
@@ -1552,6 +1760,43 @@ class TelegramBotService
                 'message_id' => $failedLog->telegram_message_id,
                 'text' => $failedLog->raw_text,
             ]);
+
+            return;
+        }
+
+        if (str_starts_with($data, 'undo_edit_')) {
+            $editLogId = (int) str_replace('undo_edit_', '', $data);
+            $editLog = TelegramMessage::find($editLogId);
+            $snapshot = Cache::get("tg_undo_edit_{$editLogId}")
+                ?? ($editLog?->raw_ai_payload['previous_snapshot'] ?? null);
+
+            $journalId = $snapshot['journal_id'] ?? $editLog?->journal_entry_id;
+            $journal = $journalId ? JournalEntry::find($journalId) : null;
+
+            if (! $journal || empty($snapshot['items'])) {
+                $this->answerCallbackQuery($id, 'Data sebelum koreksi tidak ditemukan.');
+
+                return;
+            }
+
+            $restoredJournal = $this->accountingService->updateJournalEntry($journal, [
+                'date' => ! empty($snapshot['date']) ? Carbon::parse($snapshot['date']) : $journal->date,
+                'description' => $snapshot['description'] ?? $journal->description,
+                'reference_number' => $snapshot['reference_number'] ?? $journal->reference_number,
+                'source' => $snapshot['source'] ?? $journal->source,
+                'receipt_image' => $snapshot['receipt_image'] ?? $journal->receipt_image,
+            ], $snapshot['items']);
+
+            $editLog?->update(['status' => TelegramMessageStatus::Reverted]);
+            Cache::forget("tg_undo_edit_{$editLogId}");
+
+            $this->answerCallbackQuery($id, "Koreksi {$restoredJournal->entry_number} dibatalkan, transaksi dikembalikan ke semula!");
+
+            if ($chatId && $messageId) {
+                $originalText = $message['text'] ?? '';
+                $updatedText = $originalText."\n\n↩️ <b>[KOREKSI DIBATALKAN]</b> Transaksi <code>{$restoredJournal->entry_number}</code> telah dikembalikan ke data semula (<b>{$restoredJournal->description}</b>).";
+                $this->editMessageText($chatId, $messageId, $updatedText);
+            }
 
             return;
         }

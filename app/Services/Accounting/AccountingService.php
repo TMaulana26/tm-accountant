@@ -16,6 +16,7 @@ use App\Models\TelegramMessage;
 use App\Models\User;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -524,8 +525,29 @@ class AccountingService
 
         // 2. Substring match on clean keyword
         if (! empty($cleanKeyword)) {
-            foreach ($wallets as $wallet) {
-                if (stripos($wallet->name, $cleanKeyword) !== false || stripos($cleanKeyword, $wallet->name) !== false) {
+            $substringMatches = $wallets->filter(function (Account $wallet) use ($cleanKeyword): bool {
+                return stripos($wallet->name, $cleanKeyword) !== false || stripos($cleanKeyword, $wallet->name) !== false;
+            });
+
+            if ($substringMatches->isNotEmpty()) {
+                return $this->pickBestWalletCandidate($substringMatches, $keyword);
+            }
+        }
+
+        $lowerInput = strtolower($keyword);
+
+        // 2.5. Specific sub-wallet / card / pocket qualifier match (e.g. "kartu debit" / "debit", or parenthetical pocket like "Biaya Tangerang")
+        if (preg_match('/\b(kartu\s+debit|debit)\b/iu', $lowerInput)) {
+            $debitWallet = $wallets->first(fn (Account $w) => stripos($w->name, 'debit') !== false);
+            if ($debitWallet) {
+                return $debitWallet;
+            }
+        }
+
+        foreach ($wallets as $wallet) {
+            if (preg_match('/\(([^)]+)\)/', $wallet->name, $m)) {
+                $qualifier = strtolower(trim($m[1]));
+                if ($qualifier !== '' && stripos($lowerInput, $qualifier) !== false) {
                     return $wallet;
                 }
             }
@@ -548,7 +570,7 @@ class AccountingService
             'tunai' => ['tunai', 'cash', 'uang tunai', 'kas tunai', 'dompet fisik', 'kontan'],
         ];
 
-        $lowerInput = strtolower($keyword);
+        $aliasMatches = collect();
 
         foreach ($wallets as $wallet) {
             $lowerWalletName = strtolower($wallet->name);
@@ -567,27 +589,88 @@ class AccountingService
                 if ($walletMatchesAlias) {
                     foreach ($patterns as $p) {
                         if (preg_match('/\b'.preg_quote($p, '/').'\b/iu', $lowerInput)) {
-                            return $wallet;
+                            $aliasMatches->push($wallet);
+                            break 2;
                         }
                     }
                 }
             }
         }
 
+        if ($aliasMatches->isNotEmpty()) {
+            return $this->pickBestWalletCandidate($aliasMatches, $keyword);
+        }
+
         // 4. Token/distinctive word match: check if distinctive word from wallet name is in keyword
+        $isLongSentence = str_word_count($keyword) > 3;
+        $ambiguousPlaceOrGenericWords = ['biaya', 'tangerang', 'jakarta', 'bandung', 'bogor', 'depok', 'bekasi', 'utara', 'selatan', 'barat', 'timur', 'pusat'];
+
         foreach ($wallets as $wallet) {
             $stripped = preg_replace('/\b(e-wallet|bank|kas|dompet|digital|fisik)\b/iu', '', $wallet->name);
             $words = preg_split('/[\s\/\(\)\-]+/', $stripped, -1, PREG_SPLIT_NO_EMPTY);
 
             foreach ($words as $w) {
                 $w = trim($w);
-                if (mb_strlen($w) >= 3 && preg_match('/\b'.preg_quote($w, '/').'\b/iu', $lowerInput)) {
+                $lowerW = mb_strtolower($w);
+                if (mb_strlen($w) < 3) {
+                    continue;
+                }
+
+                if ($isLongSentence && in_array($lowerW, $ambiguousPlaceOrGenericWords, true)) {
+                    // Only match ambiguous place/generic words in a long sentence if preceded by a payment preposition
+                    if (preg_match('/\b(?:pakai|pake|via|dari|lewat|menggunakan|melalui|kantong|dompet|rekening)\s+(?:[a-z0-9]+\s+)?'.preg_quote($w, '/').'\b/iu', $lowerInput)) {
+                        return $wallet;
+                    }
+
+                    continue;
+                }
+
+                if (preg_match('/\b'.preg_quote($w, '/').'\b/iu', $lowerInput)) {
                     return $wallet;
                 }
             }
         }
 
         return $fallbackToDefault ? $this->getDefaultPaymentAccount() : null;
+    }
+
+    /**
+     * Pick the most appropriate wallet when multiple wallets share a brand name (e.g. "Bank Jago / Digital" vs "Debit Bank Jago" vs "Jago (Biaya Tangerang)").
+     *
+     * @param  Collection<int, Account>  $candidates
+     */
+    protected function pickBestWalletCandidate($candidates, string $input): Account
+    {
+        if ($candidates->count() === 1) {
+            return $candidates->first();
+        }
+
+        $lowerInput = strtolower($input);
+        $mentionsDebit = (bool) preg_match('/\b(kartu\s+debit|debit)\b/iu', $lowerInput);
+
+        if ($mentionsDebit) {
+            $debitMatch = $candidates->first(fn (Account $w) => stripos($w->name, 'debit') !== false);
+            if ($debitMatch) {
+                return $debitMatch;
+            }
+        }
+
+        // Check if input mentions any parenthetical qualifier
+        foreach ($candidates as $candidate) {
+            if (preg_match('/\(([^)]+)\)/', $candidate->name, $m)) {
+                $qualifier = strtolower(trim($m[1]));
+                if ($qualifier !== '' && stripos($lowerInput, $qualifier) !== false) {
+                    return $candidate;
+                }
+            }
+        }
+
+        // Otherwise, prefer primary wallet (neither a debit card nor a specialized parenthetical pocket)
+        $primary = $candidates->first(function (Account $w): bool {
+            return stripos($w->name, 'debit') === false && ! str_contains($w->name, '(');
+        });
+
+        return $primary ?? $candidates->first();
     }
 
     /**

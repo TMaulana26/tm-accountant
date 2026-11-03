@@ -365,3 +365,349 @@ it('handles direct wallet balance adjustments (delta_amount and target_balance) 
     expect((float) $gopay->fresh()->balance)->toBe(57100.0)
         ->and(JournalEntry::where('description', 'like', '%GoPay%')->exists())->toBeTrue();
 });
+
+it('prevents cascading overwrites and deletions when re-submitting a transaction after Undo (Nov 1 Incident Regression)', function () {
+    Http::fake([
+        'https://api.telegram.org/*' => Http::response(['ok' => true, 'result' => ['message_id' => 601]]),
+    ]);
+
+    $cashParent = Account::where('code', '1-1000')->firstOrFail();
+    $debitJago = Account::create([
+        'code' => '1-1107',
+        'name' => 'Debit Bank Jago',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $cashParent->id,
+        'is_active' => true,
+        'is_default' => false,
+    ]);
+    Account::create([
+        'code' => '6-10003',
+        'name' => 'Transportasi & Bensin',
+        'type' => AccountType::Expense,
+        'category' => AccountCategory::OperatingExpense,
+        'is_active' => true,
+    ]);
+
+    $accounting = app(AccountingService::class);
+    $kas = Account::where('code', '1-1101')->firstOrFail();
+    $jago = Account::where('code', '1-1105')->firstOrFail();
+
+    // 1. Legitimate prior transaction: Transfer 50k from Bank Jago to Debit Bank Jago
+    $transferJournal = $accounting->createSimpleTransaction(
+        date: now(),
+        type: 'transfer',
+        amount: 50000,
+        sourceAccount: $jago,
+        destinationAccount: $debitJago,
+        description: 'Transfer ke Kartu Debit'
+    );
+
+    TelegramMessage::create([
+        'telegram_message_id' => 697,
+        'chat_id' => '999111',
+        'from_id' => '999111',
+        'intent' => 'record_transfer',
+        'raw_text' => 'Transfer 50k ke kartu debit dari bank jago',
+        'journal_entry_id' => $transferJournal->id,
+        'status' => TelegramMessageStatus::Processed,
+    ]);
+
+    // 2. User sends "35500 ongkos dari rumah a Vio ke ciapus" (without wallet -> goes to Default Kas Tunai)
+    $ongkosJournal = $accounting->createSimpleTransaction(
+        date: now(),
+        type: 'expense',
+        amount: 35500,
+        sourceAccount: $kas,
+        destinationAccount: Account::where('code', '6-10003')->firstOrFail(),
+        description: 'Ongkos dari Rumah A Vio ke Ciapus'
+    );
+
+    TelegramMessage::create([
+        'telegram_message_id' => 698,
+        'chat_id' => '999111',
+        'from_id' => '999111',
+        'intent' => 'record_expense',
+        'raw_text' => '35500 ongkos dari rumah a Vio ke ciapus',
+        'journal_entry_id' => $ongkosJournal->id,
+        'status' => TelegramMessageStatus::Processed,
+    ]);
+
+    // 3. User clicks "Batalkan / Undo" on the 35500 ongkos transaction
+    $bot = app(TelegramBotService::class);
+    $bot->handleUpdate([
+        'callback_query' => [
+            'id' => 'cb-undo-698',
+            'from' => ['id' => '999111'],
+            'data' => "undo_journal_{$ongkosJournal->id}",
+            'message' => [
+                'message_id' => 6980,
+                'chat' => ['id' => '999111'],
+                'text' => 'PENGELUARAN BERHASIL DICATAT',
+            ],
+        ],
+    ]);
+
+    expect(JournalEntry::find($ongkosJournal->id))->toBeNull()
+        ->and(TelegramMessage::where('telegram_message_id', 698)->first()->status)->toBe(TelegramMessageStatus::Reverted);
+
+    // 4. User re-sends full sentence: "35500 ongkos dari rumah a Vio ke ciapus pakai kartu debit"
+    // Even if AI misclassifies as update_transaction with wallet_account, our guardrail converts it to record_expense!
+    $aiMock = Mockery::mock(AiServiceManager::class);
+    $aiMock->shouldReceive('processMessage')
+        ->once()
+        ->with('35500 ongkos dari rumah a Vio ke ciapus pakai kartu debit')
+        ->andReturnUsing(function () {
+            // Standalone transaction sentence MUST NOT have previous transactions injected into context
+            expect(AiServiceManager::$activeConversationContext)->toBeEmpty();
+
+            return [
+                'intent' => 'update_transaction',
+                'parameters' => [
+                    'wallet_account' => 'Debit Bank Jago',
+                ],
+                'reply_text' => null,
+            ];
+        });
+
+    app()->instance(AiServiceManager::class, $aiMock);
+
+    $bot = app(TelegramBotService::class);
+    $bot->handleUpdate([
+        'message' => [
+            'message_id' => 699,
+            'chat' => ['id' => '999111'],
+            'from' => ['id' => '999111', 'username' => 'kangtama'],
+            'text' => '35500 ongkos dari rumah a Vio ke ciapus pakai kartu debit',
+        ],
+    ]);
+
+    // Transfer 50k MUST remain completely intact!
+    $transferJournal->refresh();
+    expect($transferJournal->description)->toBe('Transfer ke Kartu Debit')
+        ->and((float) $transferJournal->total_debit)->toBe(50000.0)
+        ->and((float) $jago->fresh()->balance)->toBe(950000.0)
+        ->and((float) $debitJago->fresh()->balance)->toBe(14500.0); // 50,000 - 35,500 = 14,500
+});
+
+it('stops at a reverted transaction and never jumps backward to overwrite an older transaction on short follow-up edit', function () {
+    Http::fake([
+        'https://api.telegram.org/*' => Http::response(['ok' => true]),
+    ]);
+
+    $accounting = app(AccountingService::class);
+    $kas = Account::where('code', '1-1101')->firstOrFail();
+    $jago = Account::where('code', '1-1105')->firstOrFail();
+    $makan = Account::where('code', '5-1101')->firstOrFail();
+
+    // 1. Older active transaction (Beli Kopi 30k via Bank Jago)
+    $kopiJournal = $accounting->createSimpleTransaction(
+        date: now(),
+        type: 'expense',
+        amount: 30000,
+        sourceAccount: $jago,
+        destinationAccount: $makan,
+        description: 'Beli Kopi AKNK'
+    );
+
+    TelegramMessage::create([
+        'telegram_message_id' => 710,
+        'chat_id' => '999111',
+        'from_id' => '999111',
+        'intent' => 'record_expense',
+        'raw_text' => 'Beli kopi 30k pakai bank jago',
+        'journal_entry_id' => $kopiJournal->id,
+        'status' => TelegramMessageStatus::Processed,
+    ]);
+
+    // 2. Newer transaction that was undone (Reverted)
+    TelegramMessage::create([
+        'telegram_message_id' => 711,
+        'chat_id' => '999111',
+        'from_id' => '999111',
+        'intent' => 'record_expense',
+        'raw_text' => 'Beli roti 15k',
+        'journal_entry_id' => null,
+        'status' => TelegramMessageStatus::Reverted,
+    ]);
+
+    $aiMock = Mockery::mock(AiServiceManager::class);
+    $aiMock->shouldReceive('processMessage')
+        ->once()
+        ->with('pakai gopay')
+        ->andReturn([
+            'intent' => 'update_transaction',
+            'parameters' => [
+                'wallet_account' => 'GoPay',
+            ],
+            'reply_text' => null,
+        ]);
+
+    app()->instance(AiServiceManager::class, $aiMock);
+
+    $bot = app(TelegramBotService::class);
+    $bot->handleUpdate([
+        'message' => [
+            'message_id' => 712,
+            'chat' => ['id' => '999111'],
+            'from' => ['id' => '999111', 'username' => 'kangtama'],
+            'text' => 'pakai gopay',
+        ],
+    ]);
+
+    // Beli Kopi 30k on Bank Jago MUST NOT be modified to GoPay!
+    expect((float) $jago->fresh()->balance)->toBe(970000.0)
+        ->and(TelegramMessage::where('telegram_message_id', 712)->first()->status)->toBe(TelegramMessageStatus::Failed);
+});
+
+it('rolls back an edit to its original state without deleting the journal entry when undo_edit callback is pressed', function () {
+    Http::fake([
+        'https://api.telegram.org/*' => Http::response(['ok' => true, 'result' => ['message_id' => 801]]),
+    ]);
+
+    $accounting = app(AccountingService::class);
+    $kas = Account::where('code', '1-1101')->firstOrFail();
+    $jago = Account::where('code', '1-1105')->firstOrFail();
+    $makan = Account::where('code', '5-1101')->firstOrFail();
+
+    $journal = $accounting->createSimpleTransaction(
+        date: now(),
+        type: 'expense',
+        amount: 25000,
+        sourceAccount: $kas,
+        destinationAccount: $makan,
+        description: 'Beli Bakso'
+    );
+
+    TelegramMessage::create([
+        'telegram_message_id' => 800,
+        'chat_id' => '999111',
+        'from_id' => '999111',
+        'intent' => 'record_expense',
+        'raw_text' => 'beli bakso 25k',
+        'journal_entry_id' => $journal->id,
+        'status' => TelegramMessageStatus::Processed,
+    ]);
+
+    $aiMock = Mockery::mock(AiServiceManager::class);
+    $aiMock->shouldReceive('processMessage')
+        ->once()
+        ->andReturn([
+            'intent' => 'update_transaction',
+            'parameters' => [
+                'wallet_account' => 'Bank Jago',
+                'amount' => 30000,
+            ],
+            'reply_text' => null,
+        ]);
+
+    app()->instance(AiServiceManager::class, $aiMock);
+
+    $bot = app(TelegramBotService::class);
+    $bot->handleUpdate([
+        'message' => [
+            'message_id' => 801,
+            'chat' => ['id' => '999111'],
+            'from' => ['id' => '999111', 'username' => 'kangtama'],
+            'text' => 'ralat pakai bank jago jadi 30k',
+        ],
+    ]);
+
+    // Verify edited state
+    expect((float) $kas->fresh()->balance)->toBe(500000.0)
+        ->and((float) $jago->fresh()->balance)->toBe(970000.0);
+
+    $editLog = TelegramMessage::where('telegram_message_id', 801)->firstOrFail();
+
+    // Now click "Batalkan Koreksi" (undo_edit_{logId})
+    $bot->handleUpdate([
+        'callback_query' => [
+            'id' => 'cb-undo-edit-801',
+            'from' => ['id' => '999111'],
+            'data' => "undo_edit_{$editLog->id}",
+            'message' => [
+                'message_id' => 802,
+                'chat' => ['id' => '999111'],
+                'text' => 'TRANSAKSI BERHASIL DIKOREKSI',
+            ],
+        ],
+    ]);
+
+    // Journal MUST STILL EXIST and be restored to 25,000 from Kas Tunai!
+    expect(JournalEntry::find($journal->id))->not->toBeNull()
+        ->and((float) $kas->fresh()->balance)->toBe(475000.0)
+        ->and((float) $jago->fresh()->balance)->toBe(1000000.0);
+});
+
+it('strictly uses the Default Wallet when a text message does not mention any wallet, ignoring AI memory contamination', function () {
+    Http::fake([
+        'https://api.telegram.org/*' => Http::response(['ok' => true]),
+    ]);
+
+    $kas = Account::where('code', '1-1101')->firstOrFail();
+    $gopay = Account::where('code', '1-1103')->firstOrFail();
+
+    // Simulate AI contaminating "Donasi 5k" with "E-Wallet GoPay" from a previous message
+    $aiMock = Mockery::mock(AiServiceManager::class);
+    $aiMock->shouldReceive('processMessage')
+        ->once()
+        ->with('Donasi 5k')
+        ->andReturn([
+            'intent' => 'record_expense',
+            'parameters' => [
+                'amount' => 5000,
+                'description' => 'Donasi',
+                'expense_account' => 'Makanan & Minuman (Harian)',
+                'payment_account' => 'E-Wallet GoPay', // Hallucinated by AI from previous context
+            ],
+            'reply_text' => null,
+        ]);
+
+    app()->instance(AiServiceManager::class, $aiMock);
+
+    $bot = app(TelegramBotService::class);
+    $bot->handleUpdate([
+        'message' => [
+            'message_id' => 901,
+            'chat' => ['id' => '999111'],
+            'from' => ['id' => '999111', 'username' => 'kangtama'],
+            'text' => 'Donasi 5k',
+        ],
+    ]);
+
+    // Must deduct from Default Wallet (Kas Tunai: 500k -> 495k), NOT GoPay (stays 50k)!
+    expect((float) $kas->fresh()->balance)->toBe(495000.0)
+        ->and((float) $gopay->fresh()->balance)->toBe(50000.0);
+});
+
+it('accurately disambiguates Bank Jago / Digital, Debit Bank Jago, and Jago (Biaya Tangerang) without location false-positives', function () {
+    $cashParent = Account::where('code', '1-1000')->firstOrFail();
+    $jagoMain = Account::where('code', '1-1105')->firstOrFail();
+    $jagoMain->update(['name' => 'Bank Jago / Digital']);
+
+    $jagoTangerang = Account::create([
+        'code' => '1-1106',
+        'name' => 'Jago (Biaya Tangerang)',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $cashParent->id,
+        'is_active' => true,
+    ]);
+
+    $debitJago = Account::create([
+        'code' => '1-1107',
+        'name' => 'Debit Bank Jago',
+        'type' => AccountType::Asset,
+        'category' => AccountCategory::CashAndBank,
+        'parent_id' => $cashParent->id,
+        'is_active' => true,
+    ]);
+
+    $accounting = app(AccountingService::class);
+
+    expect($accounting->detectWalletFromText('35500 ongkos dari rumah a Vio ke ciapus pakai kartu debit bank jago')?->id)->toBe($debitJago->id)
+        ->and($accounting->detectWalletFromText('Gojek 9k pakai debit')?->id)->toBe($debitJago->id)
+        ->and($accounting->detectWalletFromText('42500 rumah a Vio ke acara nikahan gocar pakai bank jago')?->id)->toBe($jagoMain->id)
+        ->and($accounting->detectWalletFromText('Bayar kosan pakai Biaya Tangerang')?->id)->toBe($jagoTangerang->id)
+        ->and($accounting->detectWalletFromText('Gojek dari kosan ke stasiun Tangerang 10400'))->toBeNull();
+});

@@ -181,7 +181,8 @@ class AiServiceManager
      */
     public function getOwnerName(?string $fallback = null): string
     {
-        if ($envName = config('app.owner_name')) {
+        $envName = getenv('APP_OWNER_NAME') ?: config('app.owner_name');
+        if ($envName) {
             return trim((string) $envName, '"\'');
         }
 
@@ -207,7 +208,7 @@ class AiServiceManager
      */
     public function getOwnerGender(): string
     {
-        $raw = strtolower(trim((string) config('app.owner_gender', 'laki-laki')));
+        $raw = strtolower(trim((string) (getenv('APP_OWNER_GENDER') ?: config('app.owner_gender', 'laki-laki'))));
 
         if (in_array($raw, ['perempuan', 'female', 'wanita', 'teh', 'teteh'], true)) {
             return 'perempuan';
@@ -245,7 +246,15 @@ class AiServiceManager
         $salutation = $this->getOwnerSalutation();
         $shortSalutation = $this->getOwnerShortSalutation();
 
-        $cashAccounts = $accounts->where('category.value', 'cash_and_bank')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
+        $cashCollection = $accounts->where('category.value', 'cash_and_bank')->whereNotNull('parent_id');
+        $defaultWallet = $cashCollection->firstWhere('is_default', true) ?? $cashCollection->first();
+        $defaultWalletName = $defaultWallet ? $defaultWallet->name : 'Kas Tunai';
+
+        $cashAccounts = $accounts->where('category.value', 'cash_and_bank')->map(function ($a) use ($defaultWallet) {
+            $badge = ($defaultWallet && $a->id === $defaultWallet->id) ? ' [DOMPET DEFAULT UTAMA]' : '';
+
+            return "- [{$a->code}] {$a->name}{$badge}";
+        })->implode("\n");
         $expenseAccounts = $accounts->where('type.value', 'expense')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
         $revenueAccounts = $accounts->where('type.value', 'revenue')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
         $liabilityAccounts = $accounts->where('type.value', 'liability')->map(fn ($a) => "- [{$a->code}] {$a->name}")->implode("\n");
@@ -286,7 +295,9 @@ DAFTAR AKUN (CHART OF ACCOUNTS) AKTIF:
    - Jika pengguna mencatat PEMBAYARAN HUTANG / CICILAN / PAYLATER (misal: "bayar hutang ke tante lany 300k", "bayar pinjaman 500rb", "bayar cicilan motor", "bayar paylater", "lunasin utang"), panggil `record_expense` dan WAJIB set `expense_account` ke nama akun kewajiban/hutang dari daftar di atas (misal: "Hutang Pribadi / Pinjaman", "Paylater (Shopee / GoPay)", "Hutang Kartu Kredit", "Cicilan Kendaraan / Rumah")!
    - Jika pengguna MEMINJAMKAN UANG ke orang lain / TALANGAN (misal: "pinjamkan uang ke budi 200rb", "talangin makan teman 50k", "kasbon"), panggil `record_expense` dan WAJIB set `expense_account` ke "Piutang Pribadi / Pinjaman Teman"!
    - Jika pengeluaran biaya konsumsi/belanja/operasional biasa (makan, bensin, belanja, langganan), pilih `expense_account` dari daftar akun beban di atas.
-   - Set `payment_account` ke akun rekening/dompet sumber dana. Jika tidak disebutkan, default ke Kas Tunai.
+   - ATURAN DOMPET DEFAULT & ANTI-KONTAMINASI MEMORI:
+     * Jika pesan terbaru pengguna TIDAK menyebutkan nama dompet/rekening sumber dana (contoh: "Donasi 5k", "35500 ongkos dari rumah a Vio ke ciapus"), KOSONGKAN `payment_account` (atau set ke Dompet Default Utama: "{$defaultWalletName}").
+     * DILARANG KERAS menyalin/mewarisi nama dompet (`ShopeePay`, `DANA`, `Debit Bank Jago`, dll.) dari transaksi sebelumnya di riwayat percakapan! Setiap transaksi baru yang tidak menyebut dompet WAJIB masuk ke Dompet Default Utama.
    - Tentukan `amount` dalam angka murni (misal: 25000).
 4. PEMASUKAN & PELUNASAN PIUTANG (UANG MASUK):
    - Jika pengguna mencatat pemasukan reguler (misal: "gaji masuk 15jt ke bca", "dapat bonus 500k", "hasil jualan 2jt"), panggil `record_income`.
@@ -326,8 +337,11 @@ DAFTAR AKUN (CHART OF ACCOUNTS) AKTIF:
       * `transaction_type`: "expense", "income", "transfer", atau "all".
       * `export_format`: "text" atau "excel". Set ke "excel" jika pengguna meminta dokumen/file Excel atau spreadsheet (contoh: "export mutasi bca ke excel", "kirim riwayat pengeluaran format excel", "minta file excel mutasi", "download mutasi"). Default: "text".
 9. KOREKSI / RALAT TRANSAKSI SEBELUMNYA (REPLY-TO-EDIT / FOLLOW-UP):
-   - Jika pengguna membalas (reply) pesan struk sebelumnya ATAU mengirim pesan singkat yang mengoreksi transaksi barusan (misal: "pakai bank jago", "pake shopeepay", "salah dompet harusnya jago", "ralat jadi 15k", "ubah jadi donasi ke om"), panggil `update_transaction`.
-   - Jika pesan pengguna merupakan lanjutan dari pertanyaan/konteks percakapan sebelumnya (misal bot bertanya nominal lalu pengguna menjawab "25k", atau pengguna melengkapi "Buat keponakan pakai bank jago"), gabungkan informasi dari KONTEKS PERCAKAPAN SEBELUMNYA untuk memanggil tool yang tepat (`record_expense`, `update_transaction`, dll.).
+   - HANYA panggil `update_transaction` jika:
+     a) Pengguna me-reply pesan konfirmasi bot transaksi sebelumnya (`[USER ME-REPLY PESAN INI]`), ATAU
+     b) Pesan secara eksplisit menggunakan kata ralat/koreksi (misal: "ralat", "ubah", "ganti jadi", "koreksi", "salah dompet harusnya jago", "revisi"), ATAU
+     c) Pesan pengguna sangat singkat yang HANYA menyebutkan koreksi parameter tanpa kalimat aktivitas transaksi baru (misal: "pakai bank jago", "pake shopeepay").
+   - JANGAN PERNAH memanggil `update_transaction` jika pesan pengguna adalah KALIMAT TRANSAKSI LENGKAP (memuat nominal angka DAN keterangan kegiatan/pembelian, contoh: "35500 ongkos dari rumah a Vio ke ciapus pakai kartu debit", "100k donasi ke om aga dari Dana"). Kalimat transaksi lengkap WAJIB diproses sebagai transaksi baru (`record_expense`, `record_income`, atau `record_transfer`)!
 10. PENYESUAIAN SALDO / OPNAME DOMPET:
    - Jika pengguna ingin menyesuaikan selisih saldo dompet/rekening (misal: "penyesuaian 7k", "penyesuaian dana 7100 gopay", "tambah tunai 10k dari sistem", "kurangi kas tunai 5k karena selisih", "opname saldo bca jadi 4250000", "samakan saldo kas tunai jadi 150rb"), WAJIB panggil `adjust_account_balance`!
    - Jika pengguna menyebutkan angka selisih penambahan/pengurangan (misal "penyesuaian dana 7100 gopay", "tambah tunai 10k"), isi `delta_amount` (positif untuk penambahan, negatif untuk pengurangan).
