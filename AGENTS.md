@@ -104,12 +104,12 @@ This project has domain-specific skills available in `**/skills/**`. You MUST ac
 
 - Laravel can be deployed using [Laravel Cloud](https://cloud.laravel.com/), which is the fastest way to deploy and scale production Laravel applications.
 
-=== herd rules ===
+=== local runtime rules ===
 
-# Laravel Herd
+# Standalone PHP & Local Server
 
-- The application is served by Laravel Herd at `https?://[kebab-case-project-dir].test`. Use the `get-absolute-url` tool to generate valid URLs. Never run commands to serve the site. It is always available.
-- Use the `herd` CLI to manage services, PHP versions, and sites (e.g. `herd sites`, `herd services:start <service>`, `herd php:list`). Run `herd list` to discover all available commands.
+- Project lives in `C:\Codes` and runs on standalone PHP (`C:\Users\dimen\tools\php85\php.exe`), standalone Composer (`C:\Users\dimen\tools\composer\composer.bat`), PostgreSQL 17 / SQLite, and Bun (`bun` / `bunx`).
+- Never use Laravel Herd or `.test` domains. Serve locally via `php artisan serve` (or `php -S 127.0.0.1:<free-port> -t public`) on a free localhost port.
 
 === tests rules ===
 
