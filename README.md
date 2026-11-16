@@ -32,9 +32,9 @@ Clone the repository and run the interactive installation wizard:
 git clone https://github.com/your-username/tm-accountant.git
 cd tm-accountant
 
-# 2. Install PHP & Node dependencies
+# 2. Install PHP & JS dependencies (Bun)
 composer install
-npm install && npm run build
+bun install && bun run build
 
 # 3. Run the Interactive Installation Wizard
 php artisan tmaccountant
