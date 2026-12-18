@@ -8,7 +8,6 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8081:80"
-      - "8080:8080"
     volumes:
       - ./.env:/var/www/html/.env
       - ./database:/var/www/html/database
