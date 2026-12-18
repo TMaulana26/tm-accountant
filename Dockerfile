@@ -1,11 +1,11 @@
 # ==============================================================================
 # STAGE 1: Build Frontend Assets (Vite, Tailwind v4, Filament Assets)
 # ==============================================================================
-FROM node:22-alpine AS frontend
+FROM oven/bun:1-alpine AS frontend
 WORKDIR /app
 
-COPY package*.json ./
-RUN npm ci
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 ARG VITE_REVERB_APP_KEY
 ARG VITE_REVERB_HOST
@@ -19,7 +19,7 @@ ENV VITE_REVERB_SCHEME=$VITE_REVERB_SCHEME
 
 COPY resources/ ./resources/
 COPY vite.config.js ./
-RUN npm run build
+RUN bun run build
 
 # ==============================================================================
 # STAGE 2: Production PHP-FPM + Nginx Environment
